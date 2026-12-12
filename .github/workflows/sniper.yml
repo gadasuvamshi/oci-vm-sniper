@@ -61,10 +61,17 @@ jobs:
           # WHY it failed — "Out of host capacity" (keep trying) vs a real stack
           # error (which would fail forever and needs fixing).
           if [ "$STATE" != "SUCCEEDED" ]; then
-            echo "----- OCI job log (reason) -----"
+            echo "----- OCI job log: TAIL (the error is here) -----"
+            # --query data --raw-output decodes the \n so we get real lines;
+            # tail shows the end of the apply where the failure is reported.
             oci resource-manager job get-job-logs-content --job-id "$JOB_ID" \
-              --raw-output 2>/dev/null | tail -n 25 || echo "(could not fetch job log)"
-            echo "--------------------------------"
+              --query 'data' --raw-output 2>/dev/null > /tmp/joblog.txt \
+              || echo "(could not fetch job log)"
+            tail -n 40 /tmp/joblog.txt || true
+            echo "----- error / capacity lines -----"
+            grep -iE "error|out of host|capacity|limit|quota|not authorized|forbidden|4[0-9][0-9]|5[0-9][0-9]" \
+              /tmp/joblog.txt | tail -n 20 || echo "(no obvious error line matched)"
+            echo "-------------------------------------------------"
           fi
 
           echo "state=$STATE" >> "$GITHUB_OUTPUT"
