@@ -56,6 +56,17 @@ jobs:
             sleep 20
           done
           echo "Final job state: $STATE"
+
+          # On anything other than success, print the OCI job log so we can see
+          # WHY it failed — "Out of host capacity" (keep trying) vs a real stack
+          # error (which would fail forever and needs fixing).
+          if [ "$STATE" != "SUCCEEDED" ]; then
+            echo "----- OCI job log (reason) -----"
+            oci resource-manager job get-job-logs-content --job-id "$JOB_ID" \
+              --raw-output 2>/dev/null | tail -n 25 || echo "(could not fetch job log)"
+            echo "--------------------------------"
+          fi
+
           echo "state=$STATE" >> "$GITHUB_OUTPUT"
 
       - name: 🎉 VM provisioned — notify and stop
