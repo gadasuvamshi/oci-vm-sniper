@@ -1,0 +1,6 @@
+# Never commit OCI credentials — they live ONLY as GitHub Actions secrets.
+*.pem
+*.key
+.oci/
+config
+oci_api_key*

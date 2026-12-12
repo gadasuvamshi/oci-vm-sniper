@@ -1,0 +1,3 @@
+# Force LF everywhere — the workflow's bash scripts run on a Linux runner,
+# and CRLF would inject stray \r and break them.
+* text=auto eol=lf

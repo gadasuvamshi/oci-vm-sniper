@@ -1,0 +1,89 @@
+name: OCI VM Sniper
+
+# Re-runs your OCI Resource Manager stack's apply job on a schedule.
+# When Oracle finally has A1 capacity in your region, the apply SUCCEEDS,
+# the VM is created, and this workflow opens an Issue and disables itself.
+# Normal "no capacity yet" runs are GREEN and silent — just keep waiting.
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'   # ~every 20 min (GitHub cron can lag/skip under load)
+  workflow_dispatch: {}       # "Run workflow" button for an immediate test run
+
+permissions:
+  contents: read
+  issues: write               # to open the "VM provisioned" issue
+  actions: write              # to auto-disable this workflow on success
+
+concurrency:
+  group: sniper               # never let two apply jobs overlap
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    env:
+      # OCI CLI authenticates straight from these env vars — no config file needed.
+      OCI_CLI_USER:        ${{ secrets.OCI_CLI_USER }}
+      OCI_CLI_TENANCY:     ${{ secrets.OCI_CLI_TENANCY }}
+      OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+      OCI_CLI_REGION:      ${{ secrets.OCI_CLI_REGION }}
+      OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+      OCI_STACK_ID:        ${{ secrets.OCI_STACK_ID }}
+    steps:
+      - name: Install OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Trigger stack apply and wait for the result
+        id: apply
+        run: |
+          set -euo pipefail
+          echo "Creating apply job for stack: $OCI_STACK_ID"
+          JOB_ID=$(oci resource-manager job create-apply-job \
+            --stack-id "$OCI_STACK_ID" \
+            --execution-plan-strategy AUTO_APPROVED \
+            --query 'data.id' --raw-output)
+          echo "Apply job: $JOB_ID"
+
+          STATE=UNKNOWN
+          for i in $(seq 1 30); do
+            STATE=$(oci resource-manager job get --job-id "$JOB_ID" \
+              --query 'data."lifecycle-state"' --raw-output)
+            echo "[poll $i] state = $STATE"
+            case "$STATE" in
+              SUCCEEDED|FAILED|CANCELED) break ;;
+            esac
+            sleep 20
+          done
+          echo "Final job state: $STATE"
+          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+
+      - name: 🎉 VM provisioned — notify and stop
+        if: steps.apply.outputs.state == 'SUCCEEDED'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "SUCCESS — the apply job completed. Your VM is (very likely) up."
+          cat > /tmp/issue-body.md <<EOF
+          The OCI Resource Manager apply job SUCCEEDED at $(date -u '+%Y-%m-%d %H:%M UTC').
+
+          Next steps:
+          1. Open the OCI console → Compute → Instances and confirm the A1 instance is running.
+          2. Copy its public IP.
+          3. This workflow has been auto-disabled so it stops hammering Oracle.
+
+          (If the instance did NOT actually come up, re-enable the workflow from the Actions tab.)
+          EOF
+          gh issue create \
+            --title "🎉 VM PROVISIONED — check OCI and grab the IP" \
+            --body-file /tmp/issue-body.md \
+            || echo "Issue create failed (apply still succeeded — check OCI manually)."
+          gh workflow disable sniper.yml \
+            || echo "Could not auto-disable — disable 'OCI VM Sniper' manually in the Actions tab."
+
+      - name: Still waiting (no capacity yet)
+        if: steps.apply.outputs.state != 'SUCCEEDED'
+        run: |
+          echo "No capacity yet (job state: ${{ steps.apply.outputs.state }})."
+          echo "This is normal — the next scheduled run will try again."
