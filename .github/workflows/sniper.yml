@@ -67,7 +67,7 @@ jobs:
             oci resource-manager job get-job-logs-content --job-id "$JOB_ID" \
               --query 'data' --raw-output 2>/dev/null > /tmp/joblog.txt || true
             REASON=$(grep -iE "\[ERROR\]" /tmp/joblog.txt | tail -n 3)
-            echo "Reason: ${REASON:-unknown — see the job's logs in the OCI console}"
+            echo "Reason: ${REASON:-unknown - see the OCI console job logs}"
           fi
 
           echo "state=$STATE" >> "$GITHUB_OUTPUT"
