@@ -75,6 +75,7 @@ jobs:
                 --title "VM PROVISIONED - check OCI and grab the IP" \
                 --body-file /tmp/issue-body.md || echo "(issue create failed)"
               gh workflow disable sniper.yml || echo "(auto-disable failed - disable it manually)"
+              touch /tmp/won     # tell the relaunch step NOT to start another window
               exit 0
             fi
 
@@ -89,5 +90,26 @@ jobs:
             fi
           done
 
-          echo "This 5-hour window is done. Trigger another run (or wait for the"
-          echo "best-effort schedule) to keep hunting."
+          echo "This 5-hour window is done; the relaunch step starts the next one."
+
+      - name: Relaunch the next window
+        if: always()                 # run even if the hunt step errored out
+        env:
+          # A PAT (NOT the default token) so this dispatch actually starts a new
+          # run. Needs repo 'oci-vm-sniper' + Actions: Read and write.
+          GH_TOKEN: ${{ secrets.SELF_DISPATCH_TOKEN }}
+        run: |
+          set +e
+          if [ -f /tmp/won ]; then
+            echo "We won - not relaunching."
+            exit 0
+          fi
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "SELF_DISPATCH_TOKEN not set yet - chain stops here."
+            echo "Add the PAT secret to make it relaunch forever."
+            exit 0
+          fi
+          echo "Starting the next hunt window..."
+          gh workflow run sniper.yml --ref main \
+            && echo "Next window queued." \
+            || echo "Relaunch failed - check SELF_DISPATCH_TOKEN has Actions: write."
