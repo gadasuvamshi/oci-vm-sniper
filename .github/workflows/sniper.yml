@@ -1,103 +1,93 @@
 name: OCI VM Sniper
 
-# Re-runs your OCI Resource Manager stack's apply job on a schedule.
-# When Oracle finally has A1 capacity in your region, the apply SUCCEEDS,
-# the VM is created, and this workflow opens an Issue and disables itself.
-# Normal "no capacity yet" runs are GREEN and silent — just keep waiting.
+# Keeps re-running your OCI Resource Manager stack's apply job until Oracle has
+# A1 capacity, then creates the VM, opens an issue, and disables itself.
+#
+# IMPORTANT: GitHub's scheduled cron is best-effort and often does not fire on
+# new repos / high-frequency schedules. So each run does NOT rely on it — it
+# hunts on its own for ~5 hours (15 tries, 20 min apart). One manual run already
+# gives you all-day coverage; the cron is just a best-effort way to start the
+# next window.
 
 on:
   schedule:
-    - cron: '*/20 * * * *'   # ~every 20 min (GitHub cron can lag/skip under load)
-  workflow_dispatch: {}       # "Run workflow" button for an immediate test run
+    - cron: '9,29,49 * * * *'   # ~every 20 min, offset off :00 to dodge dropped runs
+  workflow_dispatch: {}          # "Run workflow" button
 
 permissions:
   contents: read
-  issues: write               # to open the "VM provisioned" issue
-  actions: write              # to auto-disable this workflow on success
+  issues: write                  # open the "VM provisioned" issue
+  actions: write                 # auto-disable this workflow on success
 
 concurrency:
-  group: sniper               # never let two apply jobs overlap
+  group: sniper                  # never run two hunts at once
   cancel-in-progress: false
 
 jobs:
   apply:
     runs-on: ubuntu-latest
+    timeout-minutes: 350         # just under GitHub's 6-hour job cap
     env:
-      # OCI CLI authenticates straight from these env vars — no config file needed.
       OCI_CLI_USER:        ${{ secrets.OCI_CLI_USER }}
       OCI_CLI_TENANCY:     ${{ secrets.OCI_CLI_TENANCY }}
       OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
       OCI_CLI_REGION:      ${{ secrets.OCI_CLI_REGION }}
       OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
       OCI_STACK_ID:        ${{ secrets.OCI_STACK_ID }}
+      GH_TOKEN:            ${{ github.token }}
     steps:
       - name: Install OCI CLI
         run: pip install --quiet oci-cli
 
-      - name: Trigger stack apply and wait for the result
-        id: apply
+      - name: Hunt for A1 capacity
         run: |
-          set -euo pipefail
-          echo "Creating apply job for stack: $OCI_STACK_ID"
-          JOB_ID=$(oci resource-manager job create-apply-job \
-            --stack-id "$OCI_STACK_ID" \
-            --execution-plan-strategy AUTO_APPROVED \
-            --query 'data.id' --raw-output)
-          echo "Apply job: $JOB_ID"
+          set +e                       # keep looping even if a single call fails
+          ATTEMPTS=15                  # ~15 tries x 20 min apart = ~5 hour window
+          GAP=1200                     # seconds between tries (20 min)
 
-          STATE=UNKNOWN
-          for i in $(seq 1 30); do
-            STATE=$(oci resource-manager job get --job-id "$JOB_ID" \
-              --query 'data."lifecycle-state"' --raw-output)
-            echo "[poll $i] state = $STATE"
-            case "$STATE" in
-              SUCCEEDED|FAILED|CANCELED) break ;;
-            esac
-            sleep 20
-          done
-          echo "Final job state: $STATE"
+          for n in $(seq 1 "$ATTEMPTS"); do
+            echo "========== attempt $n/$ATTEMPTS  $(date -u '+%Y-%m-%d %H:%M UTC') =========="
 
-          # On anything other than success, print the OCI job log so we can see
-          # WHY it failed — "Out of host capacity" (keep trying) vs a real stack
-          # error (which would fail forever and needs fixing).
-          if [ "$STATE" != "SUCCEEDED" ]; then
-            # Surface just the terraform error line(s): keeps the log clean and
-            # flags loudly if the reason ever changes (e.g. a quota limit rather
-            # than "Out of host capacity").
+            JOB_ID=$(oci resource-manager job create-apply-job \
+              --stack-id "$OCI_STACK_ID" \
+              --execution-plan-strategy AUTO_APPROVED \
+              --query 'data.id' --raw-output)
+            echo "apply job: ${JOB_ID:-<none - check OCI auth>}"
+
+            STATE=UNKNOWN
+            for i in $(seq 1 30); do
+              STATE=$(oci resource-manager job get --job-id "$JOB_ID" \
+                --query 'data."lifecycle-state"' --raw-output 2>/dev/null)
+              case "$STATE" in SUCCEEDED|FAILED|CANCELED) break ;; esac
+              sleep 20
+            done
+            echo "result: $STATE"
+
+            if [ "$STATE" = "SUCCEEDED" ]; then
+              echo "SUCCESS - VM provisioned!"
+              printf '%s\n' \
+                "The OCI apply job SUCCEEDED at $(date -u '+%Y-%m-%d %H:%M UTC')." \
+                "" \
+                "1. OCI console -> Compute -> Instances: confirm the A1 instance is running." \
+                "2. Copy its public IP." \
+                "3. This workflow has auto-disabled itself." > /tmp/issue-body.md
+              gh issue create \
+                --title "VM PROVISIONED - check OCI and grab the IP" \
+                --body-file /tmp/issue-body.md || echo "(issue create failed)"
+              gh workflow disable sniper.yml || echo "(auto-disable failed - disable it manually)"
+              exit 0
+            fi
+
             oci resource-manager job get-job-logs-content --job-id "$JOB_ID" \
-              --query 'data' --raw-output 2>/dev/null > /tmp/joblog.txt || true
-            REASON=$(grep -iE "\[ERROR\]" /tmp/joblog.txt | tail -n 3)
-            echo "Reason: ${REASON:-unknown - see the OCI console job logs}"
-          fi
+              --query 'data' --raw-output 2>/dev/null > /tmp/joblog.txt
+            REASON=$(grep -iE "\[ERROR\]" /tmp/joblog.txt | tail -n 1)
+            echo "no capacity yet: ${REASON:-unknown - see OCI console job logs}"
 
-          echo "state=$STATE" >> "$GITHUB_OUTPUT"
+            if [ "$n" -lt "$ATTEMPTS" ]; then
+              echo "sleeping 20 min before next try..."
+              sleep "$GAP"
+            fi
+          done
 
-      - name: 🎉 VM provisioned — notify and stop
-        if: steps.apply.outputs.state == 'SUCCEEDED'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          echo "SUCCESS — the apply job completed. Your VM is (very likely) up."
-          cat > /tmp/issue-body.md <<EOF
-          The OCI Resource Manager apply job SUCCEEDED at $(date -u '+%Y-%m-%d %H:%M UTC').
-
-          Next steps:
-          1. Open the OCI console → Compute → Instances and confirm the A1 instance is running.
-          2. Copy its public IP.
-          3. This workflow has been auto-disabled so it stops hammering Oracle.
-
-          (If the instance did NOT actually come up, re-enable the workflow from the Actions tab.)
-          EOF
-          gh issue create \
-            --title "🎉 VM PROVISIONED — check OCI and grab the IP" \
-            --body-file /tmp/issue-body.md \
-            || echo "Issue create failed (apply still succeeded — check OCI manually)."
-          gh workflow disable sniper.yml \
-            || echo "Could not auto-disable — disable 'OCI VM Sniper' manually in the Actions tab."
-
-      - name: Still waiting (no capacity yet)
-        if: steps.apply.outputs.state != 'SUCCEEDED'
-        run: |
-          echo "No capacity yet (job state: ${{ steps.apply.outputs.state }})."
-          echo "This is normal — the next scheduled run will try again."
+          echo "This 5-hour window is done. Trigger another run (or wait for the"
+          echo "best-effort schedule) to keep hunting."
