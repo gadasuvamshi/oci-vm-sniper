@@ -1,15 +1,15 @@
 name: OCI VM Sniper
 
 on:
-  workflow_dispatch: {}          # Trigger manually from the Actions tab (or via SELF_DISPATCH_TOKEN)
+  workflow_dispatch: {}
 
 permissions:
   contents: read
-  issues: write                  # Open the "VM provisioned" issue
-  actions: write                 # Auto-disable this workflow on success
+  issues: write
+  actions: write
 
 concurrency:
-  group: sniper                  # Never run two hunts at once
+  group: sniper
   cancel-in-progress: false
 
 env:
@@ -23,7 +23,7 @@ env:
 jobs:
   apply-part-1:
     runs-on: ubuntu-latest
-    timeout-minutes: 330         # 5.5-hour cap (stays safely under GitHub's 6-hour job limit)
+    timeout-minutes: 330
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -33,8 +33,8 @@ jobs:
       - name: Hunt for A1 capacity (Hours 1–5)
         run: |
           set +e
-          ATTEMPTS=300           # 300 tries x 1 min = 5 hours
-          INTERVAL=60            # Target 1 minute per cycle
+          ATTEMPTS=60            # 60 tries x 5 min = 5 hours
+          INTERVAL=300           # 5 minutes (300 seconds) per cycle
 
           for n in $(seq 1 "$ATTEMPTS"); do
             START_TS=$(date +%s)
@@ -43,8 +43,9 @@ jobs:
             JOB_ID=$(oci resource-manager job create-apply-job \
               --stack-id "$OCI_STACK_ID" \
               --execution-plan-strategy AUTO_APPROVED \
+              --max-attempts 1 \
               --query 'data.id' --raw-output)
-            echo "apply job: ${JOB_ID:-<none - check OCI auth or stack lock>}"
+            echo "apply job: ${JOB_ID:-<none - rate limited or stack locked>}"
 
             STATE=UNKNOWN
             if [ -n "$JOB_ID" ]; then
@@ -83,7 +84,7 @@ jobs:
               ELAPSED=$(( $(date +%s) - START_TS ))
               WAIT=$(( INTERVAL - ELAPSED ))
               if [ "$WAIT" -gt 0 ]; then
-                echo "sleeping ${WAIT}s to maintain 1-min interval..."
+                echo "sleeping ${WAIT}s to maintain 5-min interval..."
                 sleep "$WAIT"
               fi
             fi
@@ -100,7 +101,6 @@ jobs:
       - name: Check if Part 1 already provisioned the VM
         id: check_vm
         run: |
-          # If Part 1 disabled the workflow on success, skip Part 2 immediately
           STATE=$(gh workflow view sniper.yml --json state --jq '.state' 2>/dev/null || echo "active")
           echo "workflow_state=$STATE" >> "$GITHUB_OUTPUT"
 
@@ -112,8 +112,8 @@ jobs:
         if: steps.check_vm.outputs.workflow_state == 'active'
         run: |
           set +e
-          ATTEMPTS=300           # Next 300 tries x 1 min = 5 hours (10 hours total)
-          INTERVAL=60
+          ATTEMPTS=60            # Next 60 tries x 5 min = 5 hours (10 hours total)
+          INTERVAL=300           # 5 minutes (300 seconds) per cycle
 
           for n in $(seq 1 "$ATTEMPTS"); do
             START_TS=$(date +%s)
@@ -122,8 +122,9 @@ jobs:
             JOB_ID=$(oci resource-manager job create-apply-job \
               --stack-id "$OCI_STACK_ID" \
               --execution-plan-strategy AUTO_APPROVED \
+              --max-attempts 1 \
               --query 'data.id' --raw-output)
-            echo "apply job: ${JOB_ID:-<none - check OCI auth or stack lock>}"
+            echo "apply job: ${JOB_ID:-<none - rate limited or stack locked>}"
 
             STATE=UNKNOWN
             if [ -n "$JOB_ID" ]; then
@@ -163,7 +164,7 @@ jobs:
               ELAPSED=$(( $(date +%s) - START_TS ))
               WAIT=$(( INTERVAL - ELAPSED ))
               if [ "$WAIT" -gt 0 ]; then
-                echo "sleeping ${WAIT}s to maintain 1-min interval..."
+                echo "sleeping ${WAIT}s to maintain 5-min interval..."
                 sleep "$WAIT"
               fi
             fi
